@@ -188,7 +188,10 @@ impl State {
         let stm_king_bucket = Self::king_bucket(stm_ksq ^ stm_flip);
         let nstm_king_bucket = Self::king_bucket(nstm_ksq ^ nstm_flip);
 
-        let threats = [b.threats_by(Color::WHITE, occ), b.threats_by(Color::BLACK, occ)];
+        let threats = [
+            b.threats_by(Color::WHITE, occ),
+            b.threats_by(Color::BLACK, occ),
+        ];
 
         for sq in b.occupied() {
             let piece = b.piece_at(sq);
