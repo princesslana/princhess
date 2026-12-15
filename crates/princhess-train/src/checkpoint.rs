@@ -44,14 +44,7 @@ pub fn save(path: &Path, header: &Table, blocks: &[&[f32]]) -> io::Result<()> {
         .map_err(IntoInnerError::into_error)?
         .sync_all()?;
 
-    fs::rename(&tmp_path, path)?;
-
-    // The rename itself is only durable once the directory entry is synced.
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    File::open(dir)?.sync_all()
+    fs::rename(&tmp_path, path)
 }
 
 /// # Errors
