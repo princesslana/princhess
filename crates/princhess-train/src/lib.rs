@@ -4,6 +4,7 @@
 #![allow(clippy::multiple_crate_versions)]
 
 pub mod args;
+pub mod checkpoint;
 pub mod data;
 pub mod eg_policy;
 pub mod mg_policy;

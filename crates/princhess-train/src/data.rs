@@ -320,6 +320,17 @@ impl<T: Pod> TrainingData<T> {
     /// is smaller than one full buffer.
     #[must_use]
     pub fn new(path: &str) -> Self {
+        Self::starting_at(path, 0)
+    }
+
+    /// Starts reading `positions_consumed` positions into the file, as reported by
+    /// `positions_consumed()` on an earlier run over the same file.
+    ///
+    /// # Panics
+    ///
+    /// As `new`, and if `positions_consumed` is beyond the end of the file.
+    #[must_use]
+    pub fn starting_at(path: &str, positions_consumed: u64) -> Self {
         let file = File::open(path).expect("Failed to open training data file");
         let file_size = file.metadata().unwrap().len() as usize;
         assert!(
@@ -332,6 +343,10 @@ impl<T: Pod> TrainingData<T> {
             file_positions >= BUFFER_COUNT,
             "Training file has {file_positions} positions, need at least {BUFFER_COUNT} (BUFFER_COUNT)"
         );
+        assert!(
+            positions_consumed <= file_positions as u64,
+            "Start position {positions_consumed} is beyond the {file_positions} positions in the file"
+        );
 
         let (full_tx, full_rx) = sync_channel(1);
         let (empty_tx, empty_rx) = sync_channel(1);
@@ -342,7 +357,11 @@ impl<T: Pod> TrainingData<T> {
         let path = path.to_string();
         let reader = thread::spawn(move || {
             let mut file = File::open(&path).expect("Failed to open training data file");
-            let mut positions_consumed: u64 = 0;
+            file.seek(SeekFrom::Start(
+                positions_consumed * mem::size_of::<T>() as u64,
+            ))
+            .unwrap();
+            let mut positions_consumed = positions_consumed;
 
             while let Ok(mut buf) = empty_rx.recv() {
                 loop {
@@ -369,7 +388,7 @@ impl<T: Pod> TrainingData<T> {
             full_rx,
             empty_tx,
             current_buf: vec![0u8; Self::BUFFER_SIZE],
-            positions_consumed: 0,
+            positions_consumed,
             _reader: reader,
             _record: PhantomData,
         }

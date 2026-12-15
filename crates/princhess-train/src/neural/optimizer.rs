@@ -63,6 +63,23 @@ impl<N: Optimizable, S: LRScheduler> AdamWOptimizer<N, S> {
         self.step
     }
 
+    pub fn momentum(&self) -> &[f32] {
+        &self.momentum
+    }
+
+    pub fn velocity(&self) -> &[f32] {
+        &self.velocity
+    }
+
+    /// # Panics
+    ///
+    /// Panics if the moment vectors don't match the network's parameter count.
+    pub fn restore(&mut self, momentum: &[f32], velocity: &[f32], step: u32) {
+        self.momentum.copy_from_slice(momentum);
+        self.velocity.copy_from_slice(velocity);
+        self.step = step;
+    }
+
     pub fn get_learning_rate(&self) -> f32 {
         self.scheduler.get_lr(self.step)
     }
