@@ -70,30 +70,27 @@ pub fn load(path: &Path) -> io::Result<Checkpoint> {
     let lengths: Vec<usize> = match header.remove(BLOCK_LENGTHS_KEY) {
         Some(Value::Array(lengths)) => lengths
             .iter()
-            .map(|v| v.as_integer().map(|n| n as usize))
+            .map(|v| v.as_integer().and_then(|n| usize::try_from(n).ok()))
             .collect::<Option<_>>()
             .ok_or_else(|| invalid("bad block lengths"))?,
         _ => return Err(invalid("missing block lengths")),
     };
 
-    let expected_len = header_end + lengths.iter().sum::<usize>() * size_of::<f32>();
-    if bytes.len() != expected_len {
-        return Err(invalid(&format!(
-            "size {} does not match expected {expected_len}",
-            bytes.len()
-        )));
+    let mut offset = header_end;
+    let mut blocks = Vec::with_capacity(lengths.len());
+    for len in lengths {
+        let (end, block) = len
+            .checked_mul(size_of::<f32>())
+            .and_then(|n| offset.checked_add(n))
+            .and_then(|end| bytes.get(offset..end).map(|b| (end, b)))
+            .ok_or_else(|| invalid("truncated block"))?;
+        offset = end;
+        blocks.push(bytemuck::pod_collect_to_vec(block));
     }
 
-    let mut offset = header_end;
-    let blocks = lengths
-        .iter()
-        .map(|&len| {
-            let end = offset + len * size_of::<f32>();
-            let block = bytemuck::pod_collect_to_vec(&bytes[offset..end]);
-            offset = end;
-            block
-        })
-        .collect();
+    if offset != bytes.len() {
+        return Err(invalid("trailing bytes after blocks"));
+    }
 
     Ok(Checkpoint { header, blocks })
 }
