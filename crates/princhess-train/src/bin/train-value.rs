@@ -20,10 +20,11 @@ use scc::{Guard, Queue};
 use princhess::engine::SCALE;
 use princhess::state::State;
 use princhess_train::args::Args;
+use princhess_train::checkpoint;
 use princhess_train::data::{self, TrainingData, ValuePosition};
 use princhess_train::neural::{
-    AdamWOptimizer, FeedForwardNetwork, LRScheduler, OutputLayer, PolynomialWarmupDecayLRScheduler,
-    Vector,
+    AdamWOptimizer, AsParams, FeedForwardNetwork, LRScheduler, OutputLayer,
+    PolynomialWarmupDecayLRScheduler, Vector,
 };
 use princhess_train::system;
 use princhess_train::tui;
@@ -41,7 +42,7 @@ const LR_SAMPLES_PER_SUPER_BATCH: usize = 5;
 
 const LEARNING_RATE: f32 = 0.001;
 const WEIGHT_DECAY: f32 = 0.01;
-const WDL_WEIGHT: f32 = 0.3;
+const WDL_WEIGHT: f32 = 0.5;
 
 const SAVE_EVERY_N_SUPER_BATCHES: usize = 10;
 
@@ -70,6 +71,7 @@ struct TrainingConfig {
 
 struct TrainingStats {
     start_time: Instant,
+    resumed_from_super_batch: AtomicUsize,
     current_super_batch: AtomicUsize,
     current_batch_in_super: AtomicUsize,
     total_positions_processed: AtomicU64,
@@ -104,6 +106,7 @@ impl TrainingStats {
     fn new(start_time: Instant) -> Self {
         Self {
             start_time,
+            resumed_from_super_batch: AtomicUsize::new(0),
             current_super_batch: AtomicUsize::new(0),
             current_batch_in_super: AtomicUsize::new(0),
             total_positions_processed: AtomicU64::new(0),
@@ -171,6 +174,63 @@ impl TrainingStats {
         }
     }
 
+    fn write_checkpoint_state(&self, header: &mut Table) {
+        let guard = Guard::new();
+        let floats = |q: &Queue<f32>| Value::Array(q.iter(&guard).map(|&v| v.into()).collect());
+
+        let super_batch = self.current_super_batch.load(Ordering::Relaxed);
+        let positions = self.positions_consumed.load(Ordering::Relaxed);
+        header.insert("super_batch".into(), int(super_batch));
+        header.insert("positions_consumed".into(), int(positions as usize));
+        header.insert("loss_history".into(), floats(&self.loss_history));
+        header.insert("lr_history".into(), floats(&self.lr_history));
+        header.insert(
+            "best_loss".into(),
+            Value::Integer(self.best_loss.load(Ordering::Relaxed)),
+        );
+        header.insert(
+            "best_loss_sb".into(),
+            int(self.best_loss_sb.load(Ordering::Relaxed)),
+        );
+        header.insert(
+            "prev_loss".into(),
+            Value::Integer(self.prev_loss.load(Ordering::Relaxed)),
+        );
+        if let Some(net) = self.last_saved_net.lock().unwrap().as_ref() {
+            header.insert("last_saved_net".into(), net.clone().into());
+        }
+    }
+
+    fn restore_checkpoint_state(&self, header: &Table) {
+        let super_batch = header_int(header, "super_batch") as usize;
+        self.resumed_from_super_batch
+            .store(super_batch, Ordering::Relaxed);
+        self.current_super_batch
+            .store(super_batch, Ordering::Relaxed);
+        self.positions_consumed.store(
+            header_int(header, "positions_consumed") as u64,
+            Ordering::Relaxed,
+        );
+        for loss in header_floats(header, "loss_history") {
+            self.loss_history.push(loss);
+        }
+        for lr in header_floats(header, "lr_history") {
+            self.lr_history.push(lr);
+        }
+        self.best_loss
+            .store(header_int(header, "best_loss"), Ordering::Relaxed);
+        self.best_loss_sb.store(
+            header_int(header, "best_loss_sb") as usize,
+            Ordering::Relaxed,
+        );
+        self.prev_loss
+            .store(header_int(header, "prev_loss"), Ordering::Relaxed);
+        *self.last_saved_net.lock().unwrap() = header
+            .get("last_saved_net")
+            .and_then(Value::as_str)
+            .map(String::from);
+    }
+
     fn get_prev_loss(&self) -> f32 {
         self.prev_loss.load(Ordering::Relaxed) as f32 / SCALE
     }
@@ -198,6 +258,7 @@ fn main() {
         "Thread count must be at least 1, got {threads}"
     );
 
+    let resume: Option<String> = args.flag("-r", "--resume");
     let input = args.expect("input file");
 
     assert!(
@@ -205,9 +266,21 @@ fn main() {
         "{input} is not a value-format file (no .value in its name); convert it with data-shuffle --output value"
     );
 
-    let data = TrainingData::<ValuePosition>::new(&input);
+    let checkpoint = resume.map(|path| {
+        assert!(
+            checkpoint::is_checkpoint_file(Path::new(&path)),
+            "{path} is not a checkpoint file (no .checkpoint extension)"
+        );
+        checkpoint::load(Path::new(&path))
+            .unwrap_or_else(|e| panic!("Failed to load checkpoint {path}: {e}"))
+    });
 
-    let network = ValueNetwork::random();
+    let start_position = checkpoint
+        .as_ref()
+        .map_or(0, |c| header_int(&c.header, "positions_consumed") as u64);
+    let data = TrainingData::<ValuePosition>::starting_at(&input, start_position);
+
+    let mut network = ValueNetwork::random();
 
     let config = TrainingConfig {
         input_file: input.clone(),
@@ -219,9 +292,35 @@ fn main() {
     let total_steps = (TOTAL_SUPER_BATCHES * BATCHES_PER_SUPER_BATCH) as u32;
 
     let scheduler = PolynomialWarmupDecayLRScheduler::linear(LEARNING_RATE, 0.05, total_steps);
-    let optimizer = AdamWOptimizer::new(&*network, scheduler).weight_decay(WEIGHT_DECAY);
+    let mut optimizer = AdamWOptimizer::new(&*network, scheduler).weight_decay(WEIGHT_DECAY);
 
-    run_training_loop(network, optimizer, config, data);
+    let stats = TrainingStats::new(Instant::now());
+
+    let timestamp = if let Some(checkpoint) = &checkpoint {
+        check_run_identity(&checkpoint.header, &config);
+        let [params, momentum, velocity] = &checkpoint.blocks[..] else {
+            panic!(
+                "Checkpoint has {} blocks, expected 3",
+                checkpoint.blocks.len()
+            );
+        };
+        network.params_mut().copy_from_slice(params);
+        optimizer.restore(
+            momentum,
+            velocity,
+            header_int(&checkpoint.header, "step") as u32,
+        );
+        stats.restore_checkpoint_state(&checkpoint.header);
+        header_str(&checkpoint.header, "timestamp")
+    } else {
+        Utc::now().format("%Y%m%d-%H%M").to_string()
+    };
+    stats
+        .current_lr
+        .store(optimizer.get_learning_rate().to_bits(), Ordering::Relaxed);
+    drop(checkpoint);
+
+    run_training_loop(network, optimizer, config, data, stats, &timestamp);
 }
 
 fn run_training_loop<S: LRScheduler>(
@@ -229,11 +328,13 @@ fn run_training_loop<S: LRScheduler>(
     mut optimizer: AdamWOptimizer<ValueNetwork, S>,
     config: TrainingConfig,
     mut data: TrainingData<ValuePosition>,
+    stats: TrainingStats,
+    timestamp: &str,
 ) {
-    let timestamp = Utc::now().format("%Y%m%d-%H%M").to_string();
+    let start_super_batch = stats.current_super_batch.load(Ordering::Relaxed);
+    let checkpoint_path = format!("nets/value-{timestamp}.checkpoint");
 
-    let start_time = Instant::now();
-    let stats = Arc::new(TrainingStats::new(start_time));
+    let stats = Arc::new(stats);
     let stop_signal = Arc::new(AtomicBool::new(false));
 
     // Spawn TUI update thread
@@ -248,7 +349,7 @@ fn run_training_loop<S: LRScheduler>(
     });
 
     // Training loop
-    for sb in 0..TOTAL_SUPER_BATCHES {
+    for sb in start_super_batch..TOTAL_SUPER_BATCHES {
         if stop_signal.load(Ordering::Relaxed) {
             break;
         }
@@ -260,13 +361,29 @@ fn run_training_loop<S: LRScheduler>(
         // Save network periodically
         if sb == 0 || (sb + 1) % SAVE_EVERY_N_SUPER_BATCHES == 0 || sb + 1 == TOTAL_SUPER_BATCHES {
             let dir_name = format!("nets/value-{timestamp}-sb{:03}", sb + 1);
-            fs::create_dir(&dir_name).expect("Failed to create network save directory");
+            // A resumed run may redo a super batch whose network was already saved.
+            fs::create_dir_all(&dir_name).expect("Failed to create network save directory");
             let dir = Path::new(&dir_name);
             network.to_boxed_and_quantized().save_to_bin(dir);
             write_training_toml(dir, sb + 1, &stats, &config);
 
             *stats.last_saved_net.lock().unwrap() = Some(dir_name);
         }
+
+        if sb + 1 < TOTAL_SUPER_BATCHES {
+            save_checkpoint(
+                Path::new(&checkpoint_path),
+                &network,
+                &optimizer,
+                &stats,
+                &config,
+                timestamp,
+            );
+        }
+    }
+
+    if stats.current_super_batch.load(Ordering::Relaxed) >= TOTAL_SUPER_BATCHES {
+        let _ = fs::remove_file(&checkpoint_path);
     }
 
     // Give TUI time to render final state before stopping
@@ -275,6 +392,88 @@ fn run_training_loop<S: LRScheduler>(
     // Cleanup TUI
     stop_signal.store(true, Ordering::Relaxed);
     tui_thread.join().unwrap();
+}
+
+fn save_checkpoint<S: LRScheduler>(
+    path: &Path,
+    network: &ValueNetwork,
+    optimizer: &AdamWOptimizer<ValueNetwork, S>,
+    stats: &TrainingStats,
+    config: &TrainingConfig,
+    timestamp: &str,
+) {
+    let mut header = run_identity(config);
+    header.insert("timestamp".into(), timestamp.into());
+    header.insert("input_file".into(), config.input_file.clone().into());
+    header.insert("step".into(), int(optimizer.get_step() as usize));
+    stats.write_checkpoint_state(&mut header);
+
+    checkpoint::save(
+        path,
+        &header,
+        &[network.params(), optimizer.momentum(), optimizer.velocity()],
+    )
+    .expect("Failed to write checkpoint");
+}
+
+/// Everything that must match for a checkpoint to be resumed: the network shape,
+/// training data and hyperparameters. The data file may move, so only its size is checked.
+fn run_identity(config: &TrainingConfig) -> Table {
+    let mut identity = Table::new();
+    identity.insert("network_info".into(), config.network_info.clone().into());
+    identity.insert("data_positions".into(), int(config.data_positions));
+    identity.insert("total_super_batches".into(), int(TOTAL_SUPER_BATCHES));
+    identity.insert(
+        "batches_per_super_batch".into(),
+        int(BATCHES_PER_SUPER_BATCH),
+    );
+    identity.insert("batch_size".into(), int(BATCH_SIZE));
+    identity.insert("learning_rate".into(), LEARNING_RATE.into());
+    identity.insert("weight_decay".into(), WEIGHT_DECAY.into());
+    identity.insert("wdl_weight".into(), WDL_WEIGHT.into());
+    identity
+}
+
+fn check_run_identity(header: &Table, config: &TrainingConfig) {
+    for (key, expected) in run_identity(config) {
+        let found = header.get(&key);
+        assert!(
+            found == Some(&expected),
+            "Checkpoint {key} is {found:?} but this run has {expected}"
+        );
+    }
+}
+
+fn int(n: usize) -> Value {
+    Value::Integer(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+fn header_int(header: &Table, key: &str) -> i64 {
+    header
+        .get(key)
+        .and_then(Value::as_integer)
+        .unwrap_or_else(|| panic!("Checkpoint is missing integer {key}"))
+}
+
+fn header_str(header: &Table, key: &str) -> String {
+    header
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("Checkpoint is missing string {key}"))
+        .to_string()
+}
+
+fn header_floats(header: &Table, key: &str) -> Vec<f32> {
+    header
+        .get(key)
+        .and_then(Value::as_array)
+        .and_then(|values| {
+            values
+                .iter()
+                .map(|v| v.as_float().map(|f| f as f32))
+                .collect()
+        })
+        .unwrap_or_else(|| panic!("Checkpoint is missing float list {key}"))
 }
 
 fn write_training_toml(dir: &Path, sb: usize, stats: &TrainingStats, config: &TrainingConfig) {
@@ -354,8 +553,11 @@ fn render_tui(frame: &mut Frame, stats: &TrainingStats, config: &TrainingConfig)
     let super_batch = stats.current_super_batch.load(Ordering::Relaxed);
     let batch_in_super = stats.current_batch_in_super.load(Ordering::Relaxed);
     let total_batches_done = super_batch * BATCHES_PER_SUPER_BATCH + batch_in_super;
+    let resumed_from = stats.resumed_from_super_batch.load(Ordering::Relaxed);
+    let batches_done_this_run =
+        total_batches_done.saturating_sub(resumed_from * BATCHES_PER_SUPER_BATCH);
     let batches_per_sec = if elapsed.as_secs() > 0 {
-        total_batches_done as f64 / elapsed.as_secs_f64()
+        batches_done_this_run as f64 / elapsed.as_secs_f64()
     } else {
         0.0
     };
