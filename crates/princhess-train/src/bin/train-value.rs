@@ -2,7 +2,6 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::ops::AddAssign;
 use std::path::Path;
-use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -292,7 +291,9 @@ fn main() {
     let total_steps = (TOTAL_SUPER_BATCHES * BATCHES_PER_SUPER_BATCH) as u32;
 
     let scheduler = PolynomialWarmupDecayLRScheduler::linear(LEARNING_RATE, 0.05, total_steps);
-    let mut optimizer = AdamWOptimizer::new(&*network, scheduler).weight_decay(WEIGHT_DECAY);
+    let mut optimizer = AdamWOptimizer::new(&*network, scheduler)
+        .weight_decay(WEIGHT_DECAY)
+        .threads(config.threads);
 
     let stats = TrainingStats::new(Instant::now());
 
@@ -370,20 +371,15 @@ fn run_training_loop<S: LRScheduler>(
             *stats.last_saved_net.lock().unwrap() = Some(dir_name);
         }
 
-        if sb + 1 < TOTAL_SUPER_BATCHES {
-            save_checkpoint(
-                Path::new(&checkpoint_path),
-                &network,
-                &optimizer,
-                &stats,
-                &config,
-                timestamp,
-            );
-        }
-    }
-
-    if stats.current_super_batch.load(Ordering::Relaxed) >= TOTAL_SUPER_BATCHES {
-        let _ = fs::remove_file(&checkpoint_path);
+        // Kept after the final super batch too: its f32 weights allow quantisation experiments
+        save_checkpoint(
+            Path::new(&checkpoint_path),
+            &network,
+            &optimizer,
+            &stats,
+            &config,
+            timestamp,
+        );
     }
 
     // Give TUI time to render final state before stopping
@@ -663,14 +659,9 @@ fn train_super_batch<S: LRScheduler>(
                 break;
             }
 
-            // SAFETY: ValueNetwork: Zeroable guarantees all-zeros is valid.
-            unsafe { ptr::write_bytes((&mut *gradients) as *mut ValueNetwork, 0, 1) };
-
             let batch_metrics = gradients_batch(network, &mut gradients, batch, config.threads);
 
-            *gradients /= batch.len() as f32;
-
-            optimizer.update(network, &gradients);
+            optimizer.update(network, &mut gradients, batch.len() as f32);
 
             stats.record_batch(batch_metrics);
 

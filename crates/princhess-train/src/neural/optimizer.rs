@@ -1,7 +1,9 @@
 use std::marker::PhantomData;
+use std::mem;
 
 use crate::neural::lr_scheduler::LRScheduler;
 use crate::neural::optimizable::Optimizable;
+use crate::neural::parallel;
 
 pub struct AdamWOptimizer<N: Optimizable, S: LRScheduler> {
     momentum: Vec<f32>,
@@ -12,6 +14,7 @@ pub struct AdamWOptimizer<N: Optimizable, S: LRScheduler> {
     epsilon: f32,
     weight_decay: f32,
     step: u32,
+    threads: usize,
     _phantom: PhantomData<N>,
 }
 
@@ -27,6 +30,7 @@ impl<N: Optimizable, S: LRScheduler> AdamWOptimizer<N, S> {
             epsilon: 1e-8,
             weight_decay: 0.01,
             step: 0,
+            threads: 1,
             _phantom: PhantomData,
         }
     }
@@ -37,26 +41,39 @@ impl<N: Optimizable, S: LRScheduler> AdamWOptimizer<N, S> {
         self
     }
 
-    pub fn update(&mut self, network: &mut N, grad: &N) {
+    #[must_use]
+    pub fn threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
+        self
+    }
+
+    /// Applies `grad / grad_divisor` and leaves `grad` zeroed for the next batch: averaging and
+    /// zeroing are fused into the update instead of being separate passes over the gradients.
+    pub fn update(&mut self, network: &mut N, grad: &mut N, grad_divisor: f32) {
         self.step += 1;
         let bc1 = 1.0 - self.beta1.powi(self.step as i32);
         let bc2 = 1.0 - self.beta2.powi(self.step as i32);
         let lr = self.scheduler.get_lr(self.step);
         let (beta1, beta2, eps, wd) = (self.beta1, self.beta2, self.epsilon, self.weight_decay);
 
-        for (((p, &g), m), v) in network
-            .params_mut()
-            .iter_mut()
-            .zip(grad.params())
-            .zip(self.momentum.iter_mut())
-            .zip(self.velocity.iter_mut())
-        {
-            *m = beta1 * *m + (1.0 - beta1) * g;
-            *v = beta2 * *v + (1.0 - beta2) * g * g;
-            let m_hat = *m / bc1;
-            let v_hat = *v / bc2;
-            *p -= lr * (m_hat / (v_hat.sqrt() + eps) + wd * *p);
-        }
+        let params = network.params_mut();
+        let chunk = parallel::chunk_len(params.len(), self.threads);
+        let chunks = params
+            .chunks_mut(chunk)
+            .zip(grad.params_mut().chunks_mut(chunk))
+            .zip(self.momentum.chunks_mut(chunk))
+            .zip(self.velocity.chunks_mut(chunk));
+
+        parallel::for_each(chunks, |(((params, grad), momentum), velocity)| {
+            for (((p, g), m), v) in params.iter_mut().zip(grad).zip(momentum).zip(velocity) {
+                let g = mem::take(g) / grad_divisor;
+                *m = beta1 * *m + (1.0 - beta1) * g;
+                *v = beta2 * *v + (1.0 - beta2) * g * g;
+                let m_hat = *m / bc1;
+                let v_hat = *v / bc2;
+                *p -= lr * (m_hat / (v_hat.sqrt() + eps) + wd * *p);
+            }
+        });
     }
 
     pub fn get_step(&self) -> u32 {
