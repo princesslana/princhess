@@ -7,6 +7,7 @@ pub mod lr_scheduler;
 pub mod matrix;
 pub mod optimizable;
 pub mod optimizer;
+pub mod parallel;
 pub mod vector;
 
 pub use activation::*;

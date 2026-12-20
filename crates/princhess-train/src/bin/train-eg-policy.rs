@@ -391,7 +391,9 @@ fn main() {
         data_positions,
         threads,
     };
-    let optimizer = AdamWOptimizer::new(&*network, scheduler).weight_decay(0.01);
+    let optimizer = AdamWOptimizer::new(&*network, scheduler)
+        .weight_decay(0.01)
+        .threads(threads);
     run_training_loop(network, optimizer, data, config);
 }
 
@@ -762,17 +764,12 @@ fn train_super_batch<S: LRScheduler>(
                 break;
             }
 
-            gradients.zero_out();
-
             let batch_metrics = gradients_batch(network, &mut gradients, batch, config.threads);
-
-            if batch_metrics.processed_count > 0 {
-                *gradients /= batch_metrics.processed_count as f32;
-            }
+            let processed_count = batch_metrics.processed_count.max(1);
 
             stats.record_batch(batch_metrics);
 
-            optimizer.update(network, &gradients);
+            optimizer.update(network, &mut gradients, processed_count as f32);
 
             // Update current LR
             let current_lr = optimizer.get_learning_rate();

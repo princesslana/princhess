@@ -103,11 +103,6 @@ impl MgPolicyNetwork {
         allocation::zeroed_box()
     }
 
-    pub fn zero_out(&mut self) {
-        // SAFETY: MgPolicyNetwork: Zeroable guarantees all-zeros is a valid bit pattern
-        unsafe { ptr::write_bytes(ptr::from_mut::<Self>(self), 0, 1) }
-    }
-
     #[must_use]
     pub fn random() -> Box<Self> {
         let mut rng = princhess::math::Rng::default();
@@ -316,11 +311,11 @@ fn quantize_ctx(ctx: &MgCtxNetwork) -> Box<QuantizedMgCtxNetwork> {
     for (row_idx, weights_row) in weights.iter_mut().enumerate() {
         let row = ctx.weights_row(row_idx);
         for (weight_idx, w) in weights_row.iter_mut().enumerate() {
-            *w = nets::q_i16::<QA>(row[weight_idx]);
+            *w = nets::q::<_, QA>(row[weight_idx]);
         }
     }
     for (weight_idx, b) in bias.iter_mut().enumerate() {
-        *b = nets::q_i16::<QA>(ctx.bias()[weight_idx]);
+        *b = nets::q::<_, QA>(ctx.bias()[weight_idx]);
     }
 
     QuantizedMgCtxNetwork::from_raw(&weights, &bias)
@@ -334,11 +329,11 @@ fn quantize_subnets(subnets: &MgSquareSubnets) -> Box<QuantizedMgSquareSubnets> 
         for (row_idx, weights_row) in raw_w.iter_mut().enumerate() {
             let row = subnet.output.weights_row(row_idx);
             for (weight_idx, w) in weights_row.iter_mut().enumerate() {
-                *w = nets::q_i16::<QA>(row[weight_idx]);
+                *w = nets::q::<_, QA>(row[weight_idx]);
             }
         }
         for (weight_idx, b) in raw_b.iter_mut().enumerate() {
-            *b = nets::q_i16::<QA>(subnet.output.bias()[weight_idx]);
+            *b = nets::q::<_, QA>(subnet.output.bias()[weight_idx]);
         }
     }
 
